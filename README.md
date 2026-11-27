@@ -74,6 +74,35 @@ docker run -p 25:2525 -e SMTP_HOSTNAME=relay.example.org \
 
 The key file must be readable by UID 65532.
 
+Published tags are multi-arch (`linux/amd64` and `linux/arm64`), so `docker
+pull` picks the right one for the machine.
+
+### Building for other architectures
+
+The Dockerfile cross-compiles: the Go builder runs on the build machine's own
+platform and compiles for the platform given by `--platform`. No emulation
+(QEMU) is needed, and an arm64 build on an amd64 machine takes seconds.
+
+With Podman, build both architectures into one manifest list and push it:
+
+```sh
+podman build --platform linux/amd64,linux/arm64 \
+  --manifest localhost/smtprelay-list .
+podman manifest push --all localhost/smtprelay-list \
+  docker://docker.io/dtheodoro/smtprelay:<tag>
+```
+
+With Docker:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --tag docker.io/dtheodoro/smtprelay:<tag> --push .
+```
+
+A tag holds either one image or one manifest list. Pushing a single-arch
+image to an existing multi-arch tag replaces the whole tag, so always push
+every architecture together.
+
 ## Deploying with Helm
 
 The chart in `deployment/smtprelay` runs the pod as non-root with a read-only

@@ -26,7 +26,7 @@ what the service does and how it is deployed.
 |---|---|
 | `cmd/smtprelay/main.go` | Config, key loading, the `relay` handler, MX lookup, delivery |
 | `cmd/smtprelay/main_test.go` | Hermetic unit and end-to-end tests |
-| `Dockerfile` | Two-stage build: a `golang:<ver>-alpine` builder, then a pinned `alpine:<ver>` running as UID 65532 on port 2525 |
+| `Dockerfile` | Two-stage build: a `golang:<ver>-alpine` builder that cross-compiles for `--platform`, then a pinned `alpine:<ver>` running as UID 65532 on port 2525 |
 | `deployment/smtprelay/` | Helm chart (Deployment, ClusterIP Service, ServiceAccount, `helm test` pod) |
 | `Makefile` | Build, test, lint, Docker and Helm targets (`make help`); CI calls these |
 | `skaffold.yaml` | Local build and deploy loop |
@@ -116,6 +116,12 @@ the README in the same change.
 - The container runs as non-root, with a read-only root filesystem and no
   capabilities. Don't add anything that needs root, a writable filesystem or
   a port below 1024 inside the container. CI's smoke test enforces this.
+- The image builds for any platform without emulation. The builder stage is
+  `FROM --platform=$BUILDPLATFORM` and builds with `GOOS=$TARGETOS
+  GOARCH=$TARGETARCH`. The final stage has no `RUN` step (the user is
+  created in the builder, and `/etc/passwd` and `/etc/group` are copied
+  over). Don't add a `RUN` to the final stage: it would need QEMU for foreign
+  platforms. Check with `docker build --platform linux/arm64 .`.
 
 ## Writing tests
 
@@ -181,7 +187,12 @@ runnable: if a doc shows a command, run it.
   `deployment/smtprelay/templates/deployment.yaml`.
 - The container port. `SMTP_LISTEN` and `EXPOSE` in the `Dockerfile` must match
   `containerPort` in `values.yaml`; the chart also sets `SMTP_LISTEN` from it.
-- The non-root UID 65532, used in the `Dockerfile` and in `podSecurityContext`.
+- The non-root UID 65532, used in the `Dockerfile` (both stages) and in
+  `podSecurityContext`.
+- Published image tags are multi-arch (amd64 and arm64). Push every
+  architecture together, as a manifest list: a single-arch push replaces the
+  whole tag. The commands are in `README.md` under "Building for other
+  architectures".
 - When the chart changes, bump `version` in `Chart.yaml` (and the release
   `version` in `skaffold.yaml`).
 
