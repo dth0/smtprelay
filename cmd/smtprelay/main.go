@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -10,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/smtp"
@@ -17,13 +19,18 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
-	"github.com/chrj/smtpd"
+	"github.com/chrj/smtpd/v2"
 	"github.com/emersion/go-msgauth/dkim"
 	"github.com/kelseyhightower/envconfig"
 )
 
 const DKIMPATH = "/etc/smtprelay/dkim"
+
+// shutdownTimeout bounds how long in-flight sessions get to finish on SIGTERM.
+// Kubernetes sends SIGKILL after 30s by default.
+const shutdownTimeout = 25 * time.Second
 
 type Config struct {
 	Listen       string `default:"0.0.0.0:25"`
@@ -120,11 +127,7 @@ func main() {
 		}
 	}
 
-	server := &smtpd.Server{
-		Hostname:      cfg.Hostname,
-		MaxRecipients: 1,
-		Handler:       r.handle,
-	}
+	server := newServer(cfg.Hostname, r)
 
 	go func() {
 		log.Printf("Starting server at: (%s)\n", cfg.Listen)
@@ -140,8 +143,20 @@ func main() {
 
 	log.Println("Shutting down server")
 
-	if err := server.Shutdown(true); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// newServer returns the inbound SMTP server that hands each message to r.
+func newServer(hostname string, r *relay) *smtpd.Server {
+	return &smtpd.Server{
+		Hostname:      hostname,
+		MaxRecipients: 1,
+		Handler:       r.handle,
 	}
 }
 
@@ -162,7 +177,19 @@ type relay struct {
 	lookupMX func(string) ([]*net.MX, error)
 }
 
-func (r *relay) handle(_ smtpd.Peer, env smtpd.Envelope) error {
+func (r *relay) handle(ctx context.Context, _ smtpd.Peer, env *smtpd.Envelope) (context.Context, error) {
+	return ctx, r.relay(env)
+}
+
+func (r *relay) relay(env *smtpd.Envelope) error {
+	// The body is a stream in smtpd v2. Buffer it once, since it may be sent
+	// to several MX hosts. smtpd caps its size at Server.MaxMessageSize.
+	data, err := io.ReadAll(env.Data)
+	if err != nil {
+		log.Println(err)
+		return err
+	}
+
 	domain, err := getDomain(env.Recipients[0])
 	if err != nil {
 		log.Println(err)
@@ -175,12 +202,10 @@ func (r *relay) handle(_ smtpd.Peer, env smtpd.Envelope) error {
 		return err
 	}
 
-	data := env.Data
-
 	if r.dkim != nil {
 		var msg bytes.Buffer
 
-		if err := dkim.Sign(&msg, bytes.NewReader(env.Data), r.dkim); err != nil {
+		if err := dkim.Sign(&msg, bytes.NewReader(data), r.dkim); err != nil {
 			log.Println(err)
 			return err
 		}

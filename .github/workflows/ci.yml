@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly, so new CVEs in unchanged dependencies are noticed.
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -25,6 +28,21 @@ jobs:
 
       - name: test (race detector)
         run: make test-race
+
+  vuln:
+    # Fails when the code calls a function with a known vulnerability, in a
+    # dependency or in the Go standard library of the go.mod version.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: govulncheck
+        run: make vuln
 
   docker:
     # Also catches the Dockerfile builder image drifting from the go.mod version.

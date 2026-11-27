@@ -25,6 +25,11 @@ For every message:
 Delivery happens during the client's SMTP session. There is no queue: when
 delivery fails the client receives the error and is responsible for retrying.
 
+The inbound side is [`chrj/smtpd` v2](https://github.com/chrj/smtpd). A message
+ends only at `<CRLF>.<CRLF>`, so a bare `<LF>.<LF>` stays body text. This
+closes off SMTP smuggling, where text after a fake end-of-message runs as a
+second transaction with a spoofed sender.
+
 ## Configuration
 
 All settings come from environment variables:
@@ -121,7 +126,10 @@ make lint         # gofmt check and go vet
 make run          # run locally on 127.0.0.1:2525
 make smoke        # build the image and smoke-test it
 make check        # lint, test, helm-lint (no Docker needed)
+make vuln         # scan for known CVEs with govulncheck
+make outdated     # list modules with newer versions
 make ci           # everything CI runs
+make test-race-docker  # race tests in a container, if you have no C compiler
 ```
 
 Builds use `CGO_ENABLED=0` by default, so no C compiler is needed.
@@ -134,9 +142,16 @@ To build and deploy into a local cluster with [Skaffold](https://skaffold.dev),
 run `make dev`.
 
 CI (`.github/workflows/ci.yml`) runs on every push to `main` and on every pull
-request. It calls the same Makefile targets, so `make ci` reproduces it locally. It runs gofmt, `go vet` and `go test -race`, and lints and renders
-the Helm chart. It also builds the image and smoke-tests it as non-root with a
-read-only filesystem and no capabilities.
+request, plus once a week so that new CVEs in unchanged dependencies are
+noticed. It calls the same Makefile targets, so `make ci` reproduces it
+locally:
+
+- gofmt, `go vet` and `go test -race`,
+- `govulncheck`, which fails on any known vulnerability the code can reach,
+  in a dependency or in the Go standard library,
+- Helm lint and render,
+- an image build and a smoke test as non-root, with a read-only filesystem
+  and no capabilities.
 
 ## Limitations
 

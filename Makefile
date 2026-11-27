@@ -17,6 +17,7 @@ SMOKE_PORT  ?= 2525
 SMOKE_NAME  ?= smtprelay-smoke
 
 GO          ?= go
+GOVULNCHECK_VERSION ?= v1.10.0
 GOFILES     := $(shell find . -name '*.go' -not -path './vendor/*')
 
 .DEFAULT_GOAL := help
@@ -38,6 +39,12 @@ test: ## Run the tests
 .PHONY: test-race
 test-race: ## Run the tests with the race detector (needs a C compiler)
 	CGO_ENABLED=1 $(GO) test -race -count=1 ./...
+
+.PHONY: test-race-docker
+test-race-docker: ## Run test-race inside a golang container (no local C compiler needed)
+	docker run --rm -v "$(CURDIR)":/src:ro -w /src -e GOFLAGS=-buildvcs=false \
+		golang:$$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod) \
+		go test -race -count=1 ./...
 
 .PHONY: cover
 cover: ## Run the tests and print coverage per function
@@ -64,6 +71,14 @@ vet: ## Run go vet
 
 .PHONY: lint
 lint: fmt-check vet ## Run fmt-check and vet
+
+.PHONY: vuln
+vuln: ## Scan code and dependencies for known CVEs (govulncheck)
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
+.PHONY: outdated
+outdated: ## List modules that have newer versions
+	@$(GO) list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all
 
 .PHONY: tidy
 tidy: ## Tidy go.mod and go.sum
@@ -130,7 +145,7 @@ dev: ## Build and deploy into the current kube context with Skaffold
 check: lint test helm-lint ## Everything that needs no Docker: lint, test, helm-lint
 
 .PHONY: ci
-ci: lint test-race helm-lint smoke ## Everything CI runs
+ci: lint test-race vuln helm-lint smoke ## Everything CI runs
 
 .PHONY: help
 help: ## Show this help

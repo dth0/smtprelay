@@ -9,7 +9,8 @@ what the service does and how it is deployed.
   optionally DKIM-signs it, and delivers it directly to the recipient's MX hosts.
 - All of the code is in `cmd/smtprelay/main.go`, with its tests in
   `cmd/smtprelay/main_test.go`.
-- Dependencies: `github.com/chrj/smtpd` (inbound server),
+- Dependencies: `github.com/chrj/smtpd/v2` (inbound server; the v2 API is
+  context-based and `Envelope.Data` is an `io.ReadCloser` stream),
   `github.com/emersion/go-msgauth/dkim` (signing),
   `github.com/kelseyhightower/envconfig` (config), and the standard library
   `net/smtp` (outbound).
@@ -38,7 +39,10 @@ make lint           # gofmt check and go vet
 make fmt            # gofmt -w
 make check          # lint, test, helm-lint (no Docker needed)
 make smoke          # docker build, then a hardened run that checks for a 220 greeting
+make vuln           # govulncheck (version pinned in the Makefile)
+make outdated       # modules with newer versions
 make ci             # everything CI runs (test-race needs a C compiler)
+make test-race-docker  # race tests in a golang container, no gcc needed
 ```
 
 Builds default to `CGO_ENABLED=0`. `make test-race` turns cgo on, so it needs
@@ -65,9 +69,15 @@ target, not the workflow's inline commands.
   Tests swap `port` and `lookupMX` to point delivery at a local fake server.
   Add any new external dependency the same way, as a field on `relay`, rather
   than as a package global.
-- `relay.handle` is the `smtpd` handler. It runs `getDomain`, then
-  `lookupMailHosts`, signs if DKIM is on, then calls `deliver` for each host
-  until one succeeds.
+- `newServer(hostname, r)` builds the inbound `smtpd.Server`. It sets
+  `Hostname`, `MaxRecipients: 1` and `Handler`. `main()` and the tests both
+  use it, so put any new server setting here.
+- `relay.handle` is the `smtpd` handler, and `relay.relay` does the work. It
+  reads the body once with `io.ReadAll`, because it may go to several hosts.
+  Then it runs `getDomain` and `lookupMailHosts`, signs if DKIM is on, and
+  calls `deliver` for each host until one succeeds. A plain `error` reaches
+  the client as a temporary failure. Return an `smtpd.Error` to choose the
+  reply code.
 - `deliver(addr, helo, from, to, data)` does one SMTP transaction: dial, EHLO,
   STARTTLS when offered, MAIL, RCPT, DATA, QUIT.
 
@@ -79,7 +89,12 @@ the README in the same change.
 - A key file that isn't PEM returns an error; it never panics.
 - Only RSA (PKCS#1 or PKCS#8) and Ed25519 (PKCS#8) keys are accepted, because
   DKIM defines no other algorithms.
-- EHLO uses the configured hostname, never `localhost`.
+- EHLO and the inbound greeting use the configured hostname, never
+  `localhost`.
+- The inbound server takes one recipient per message.
+- No SMTP smuggling: a bare `<LF>.<LF>` (or CR) is body text, never the end of
+  a message, so no second transaction is relayed. `TestInboundIgnoresSmuggledMessage`
+  covers this. Keep it passing whenever you change or upgrade `smtpd`.
 - STARTTLS is used when offered, and the certificate is verified against the
   MX hostname. Don't add `InsecureSkipVerify` or a silent fallback to plaintext.
 - No MX records, or a not-found DNS answer: deliver to the domain itself.
@@ -102,11 +117,25 @@ the README in the same change.
   - `staticMX(hosts...)`: a fake `lookupMX`.
   - `closedPort(t)`: a port with nothing listening on it.
   - `selfSignedTLS(t)`: an untrusted server certificate.
+  - `startRelay(t, r)`: the production inbound server (`newServer`) on
+    `127.0.0.1:0`. Drive it with `smtpSession(t, addr, script)`, which sends
+    raw SMTP and returns the server's replies.
 - To make one MX fail while another works, use `::1` as the failing host. The
   fake server listens only on `127.0.0.1`.
 - `smtpd` hands the handler message data with LF line endings, and `net/smtp`
   writes CRLF on the wire. Test messages use LF so that they match production.
 - Generate keys inside the test. Don't commit key files.
+
+## Dependencies and CVEs
+
+- Before you add or upgrade a module, run `make vuln` and `make test`.
+- `go version -m bin/smtprelay` lists the modules that are actually compiled
+  in. Updates that `make outdated` shows for other modules don't change the
+  binary.
+- The Dockerfile's `golang:<minor>-alpine` builder gets the newest patch
+  release, and with it the standard library's security fixes, every time the
+  image is rebuilt.
+- To upgrade govulncheck, bump `GOVULNCHECK_VERSION` in the Makefile.
 
 ## Keep these in sync
 

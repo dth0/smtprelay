@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -13,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -21,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chrj/smtpd"
+	"github.com/chrj/smtpd/v2"
 	"github.com/emersion/go-msgauth/dkim"
 )
 
@@ -194,8 +196,10 @@ func TestLookupMailHosts(t *testing.T) {
 // --- delivery against a fake MX server ------------------------------------
 
 type received struct {
-	helo string
-	env  smtpd.Envelope
+	helo       string
+	sender     string
+	recipients []string
+	data       []byte
 }
 
 type fakeMX struct {
@@ -223,15 +227,31 @@ func startFakeMX(t *testing.T, tlsConfig *tls.Config) *fakeMX {
 	f := &fakeMX{port: port}
 	srv := &smtpd.Server{
 		TLSConfig: tlsConfig,
-		Handler: func(p smtpd.Peer, env smtpd.Envelope) error {
+		Handler: func(ctx context.Context, p smtpd.Peer, env *smtpd.Envelope) (context.Context, error) {
+			data, err := io.ReadAll(env.Data)
+			if err != nil {
+				return ctx, err
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			f.msgs = append(f.msgs, received{helo: p.HeloName, env: env})
-			return nil
+			f.msgs = append(f.msgs, received{helo: p.HeloName, sender: env.Sender, recipients: env.Recipients, data: data})
+			return ctx, nil
 		},
 	}
-	go srv.Serve(l)
-	t.Cleanup(func() { srv.Shutdown(false) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Serve(l)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+		// Shutdown can run before Serve has registered the listener (tests
+		// that never connect), so close it ourselves and wait for Serve.
+		l.Close()
+		<-done
+	})
 
 	return f
 }
@@ -258,19 +278,25 @@ func staticMX(hosts ...string) func(string) ([]*net.MX, error) {
 	}
 }
 
-func envelope(rcpt string) smtpd.Envelope {
-	return smtpd.Envelope{
+func envelope(rcpt string) *smtpd.Envelope {
+	return &smtpd.Envelope{
 		Sender:     "sender@example.org",
 		Recipients: []string{rcpt},
-		Data:       []byte(testMessage),
+		Data:       io.NopCloser(strings.NewReader(testMessage)),
 	}
+}
+
+// handle calls the smtpd handler the way the server does.
+func handle(r *relay, env *smtpd.Envelope) error {
+	_, err := r.handle(context.Background(), smtpd.Peer{}, env)
+	return err
 }
 
 func TestRelayDeliversWithoutDKIM(t *testing.T) {
 	mx := startFakeMX(t, nil)
 	r := &relay{hostname: "relay.example.org", port: mx.port, lookupMX: staticMX("127.0.0.1")}
 
-	if err := r.handle(smtpd.Peer{}, envelope("rcpt@dest.test")); err != nil {
+	if err := handle(r, envelope("rcpt@dest.test")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -282,13 +308,13 @@ func TestRelayDeliversWithoutDKIM(t *testing.T) {
 	if got.helo != "relay.example.org" {
 		t.Errorf("EHLO name = %q, want the configured hostname", got.helo)
 	}
-	if got.env.Sender != "sender@example.org" || strings.Join(got.env.Recipients, ",") != "rcpt@dest.test" {
-		t.Errorf("envelope = %s -> %v", got.env.Sender, got.env.Recipients)
+	if got.sender != "sender@example.org" || strings.Join(got.recipients, ",") != "rcpt@dest.test" {
+		t.Errorf("envelope = %s -> %v", got.sender, got.recipients)
 	}
-	if !bytes.Equal(got.env.Data, []byte(testMessage)) {
-		t.Errorf("data changed in transit:\n%q\nwant\n%q", got.env.Data, testMessage)
+	if !bytes.Equal(got.data, []byte(testMessage)) {
+		t.Errorf("data changed in transit:\n%q\nwant\n%q", got.data, testMessage)
 	}
-	if bytes.Contains(got.env.Data, []byte("DKIM-Signature")) {
+	if bytes.Contains(got.data, []byte("DKIM-Signature")) {
 		t.Error("message was signed although DKIM is disabled")
 	}
 }
@@ -307,7 +333,7 @@ func TestRelaySignsWithDKIM(t *testing.T) {
 		dkim:     &dkim.SignOptions{Domain: "example.org", Selector: "s1", Signer: priv},
 	}
 
-	if err := r.handle(smtpd.Peer{}, envelope("rcpt@dest.test")); err != nil {
+	if err := handle(r, envelope("rcpt@dest.test")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -317,7 +343,7 @@ func TestRelaySignsWithDKIM(t *testing.T) {
 	}
 
 	txt := "v=DKIM1; k=ed25519; p=" + base64.StdEncoding.EncodeToString(pub)
-	verifs, err := dkim.VerifyWithOptions(bytes.NewReader(msgs[0].env.Data), &dkim.VerifyOptions{
+	verifs, err := dkim.VerifyWithOptions(bytes.NewReader(msgs[0].data), &dkim.VerifyOptions{
 		LookupTXT: func(name string) ([]string, error) {
 			if name != "s1._domainkey.example.org" {
 				return nil, errors.New("unexpected lookup " + name)
@@ -345,7 +371,7 @@ func TestRelayFailsOverToNextMX(t *testing.T) {
 	// unreachable without IPv6), which forces a move to the second MX.
 	r := &relay{hostname: "relay.example.org", port: mx.port, lookupMX: staticMX("::1", "127.0.0.1")}
 
-	if err := r.handle(smtpd.Peer{}, envelope("rcpt@dest.test")); err != nil {
+	if err := handle(r, envelope("rcpt@dest.test")); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(mx.messages()); n != 1 {
@@ -356,7 +382,7 @@ func TestRelayFailsOverToNextMX(t *testing.T) {
 func TestRelayReportsEveryFailedMX(t *testing.T) {
 	r := &relay{hostname: "relay.example.org", port: closedPort(t), lookupMX: staticMX("::1", "127.0.0.1")}
 
-	err := r.handle(smtpd.Peer{}, envelope("rcpt@dest.test"))
+	err := handle(r, envelope("rcpt@dest.test"))
 	if err == nil {
 		t.Fatal("expected an error when no MX accepts the message")
 	}
@@ -385,7 +411,7 @@ func TestRelayRejectsBeforeDelivery(t *testing.T) {
 			mx := startFakeMX(t, nil)
 			r := &relay{hostname: "relay.example.org", port: mx.port, lookupMX: tt.lookupMX}
 
-			if err := r.handle(smtpd.Peer{}, envelope(tt.rcpt)); err == nil {
+			if err := handle(r, envelope(tt.rcpt)); err == nil {
 				t.Fatal("expected an error")
 			}
 			if n := len(mx.messages()); n != 0 {
@@ -440,5 +466,140 @@ func TestDeliverVerifiesSTARTTLSCertificate(t *testing.T) {
 func TestDeliverRejectsBadAddress(t *testing.T) {
 	if err := deliver("missing-port", "relay.example.org", "a@b", []string{"c@d"}, nil); err == nil {
 		t.Fatal("expected an error for an address without a port")
+	}
+}
+
+// --- inbound server -------------------------------------------------------
+
+// startRelay runs the production inbound server (newServer) on 127.0.0.1 and
+// returns its address.
+func startRelay(t *testing.T, r *relay) string {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newServer("relay.example.org", r)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.Serve(l)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+		l.Close()
+		<-done
+	})
+
+	return l.Addr().String()
+}
+
+// smtpSession writes the client's lines in one go and returns everything the
+// server sent until it closed the connection.
+func smtpSession(t *testing.T, addr, script string) string {
+	t.Helper()
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(c, script); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := io.ReadAll(c)
+	return string(out)
+}
+
+func TestInboundRelaysEndToEnd(t *testing.T) {
+	mx := startFakeMX(t, nil)
+	addr := startRelay(t, &relay{hostname: "relay.example.org", port: mx.port, lookupMX: staticMX("127.0.0.1")})
+
+	out := smtpSession(t, addr, "EHLO client.test\r\n"+
+		"MAIL FROM:<sender@example.org>\r\n"+
+		"RCPT TO:<rcpt@dest.test>\r\n"+
+		"DATA\r\n"+
+		strings.ReplaceAll(testMessage, "\n", "\r\n")+
+		".\r\n"+
+		"QUIT\r\n")
+
+	if !strings.HasPrefix(out, "220 relay.example.org") {
+		t.Errorf("greeting does not use the configured hostname:\n%s", out)
+	}
+
+	msgs := mx.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("got %d messages at the MX, want 1; session:\n%s", len(msgs), out)
+	}
+	if !bytes.Equal(msgs[0].data, []byte(testMessage)) {
+		t.Errorf("data = %q, want %q", msgs[0].data, testMessage)
+	}
+}
+
+func TestInboundAcceptsOneRecipient(t *testing.T) {
+	mx := startFakeMX(t, nil)
+	addr := startRelay(t, &relay{hostname: "relay.example.org", port: mx.port, lookupMX: staticMX("127.0.0.1")})
+
+	out := smtpSession(t, addr, "EHLO client.test\r\n"+
+		"MAIL FROM:<sender@example.org>\r\n"+
+		"RCPT TO:<one@dest.test>\r\n"+
+		"RCPT TO:<two@dest.test>\r\n"+
+		"QUIT\r\n")
+
+	// The reply to the second RCPT is the one just before QUIT's 221.
+	lines := strings.Split(strings.TrimSpace(out), "\r\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[len(lines)-1], "221") {
+		t.Fatalf("unexpected session:\n%s", out)
+	}
+	if reply := lines[len(lines)-2]; !strings.HasPrefix(reply, "452") && !strings.HasPrefix(reply, "5") {
+		t.Fatalf("second recipient got %q, want it refused; session:\n%s", reply, out)
+	}
+}
+
+// SMTP smuggling: a message must end only at <CRLF>.<CRLF>. A bare <LF>.<LF>
+// is body text. If the inbound server took it as the end of the message, the
+// text after it would run as a second, attacker-written transaction on the
+// relay. smtpd v1 (textproto.DotReader) had this flaw; v2 does not.
+func TestInboundIgnoresSmuggledMessage(t *testing.T) {
+	mx := startFakeMX(t, nil)
+	addr := startRelay(t, &relay{hostname: "relay.example.org", port: mx.port, lookupMX: staticMX("127.0.0.1")})
+
+	for name, terminator := range map[string]string{
+		"bare LF":   "\n.\n",
+		"bare CR":   "\r.\r",
+		"LF and CR": "\r\n.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := len(mx.messages())
+
+			out := smtpSession(t, addr, "EHLO client.test\r\n"+
+				"MAIL FROM:<sender@example.org>\r\n"+
+				"RCPT TO:<rcpt@dest.test>\r\n"+
+				"DATA\r\n"+
+				"Subject: real\r\n\r\nreal body"+terminator+
+				"MAIL FROM:<spoofed@victim.test>\r\n"+
+				"RCPT TO:<target@dest.test>\r\n"+
+				"DATA\r\n"+
+				"Subject: smuggled\r\n\r\nsmuggled body\r\n"+
+				".\r\n"+
+				"QUIT\r\n")
+
+			msgs := mx.messages()[before:]
+			if len(msgs) != 1 {
+				t.Fatalf("got %d messages at the MX, want 1 (smuggling?); session:\n%s", len(msgs), out)
+			}
+			if msgs[0].sender != "sender@example.org" {
+				t.Errorf("sender = %q, want sender@example.org", msgs[0].sender)
+			}
+			if !bytes.Contains(msgs[0].data, []byte("smuggled body")) {
+				t.Errorf("smuggled text should have stayed inside the first message: %q", msgs[0].data)
+			}
+		})
 	}
 }

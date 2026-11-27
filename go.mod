@@ -2,10 +2,9 @@ module github.com/dth0/smtprelay
 
 go 1.26.0
 
-require github.com/chrj/smtpd v0.3.1
-
 require (
-	github.com/emersion/go-msgauth v0.6.6
+	github.com/chrj/smtpd/v2 v2.7.0
+	github.com/emersion/go-msgauth v0.7.0
 	github.com/kelseyhightower/envconfig v1.4.0
 )
 
