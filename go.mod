@@ -1,6 +1,6 @@
 module github.com/dth0/smtprelay
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/chrj/smtpd/v2 v2.7.0

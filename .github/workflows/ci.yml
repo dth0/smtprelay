@@ -19,9 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # go.mod's `go` line is a minimum. Install the newest patch of that minor
+      # (as the Dockerfile's golang:<minor>-alpine image does), not exactly it.
+      - name: Go version from go.mod
+        run: echo "GO_MINOR=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod)" >> "$GITHUB_ENV"
+
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_MINOR }}
+          check-latest: true
 
       - name: lint (gofmt, go vet)
         run: make lint
@@ -31,15 +37,23 @@ jobs:
 
   vuln:
     # Fails when the code calls a function with a known vulnerability, in a
-    # dependency or in the Go standard library of the go.mod version.
+    # dependency or in the Go standard library.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
+      # Scan with the Go the image is built with: the newest patch of the
+      # go.mod minor. go-version-file would install exactly the go.mod version and report
+      # standard library CVEs that the shipped binary doesn't have.
+      - name: Go version from go.mod
+        run: echo "GO_MINOR=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod)" >> "$GITHUB_ENV"
+
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_MINOR }}
           check-latest: true
+
+      - run: go version
 
       - name: govulncheck
         run: make vuln

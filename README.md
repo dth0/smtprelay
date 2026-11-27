@@ -116,8 +116,9 @@ greeting.
 
 ## Development
 
-Requires Go (see `go.mod` for the version) and GNU Make. Docker and Helm are
-needed only for their targets. Run `make help` for the full list.
+Requires Go (see `go.mod` for the version) and GNU Make. With an older Go, the
+`go` command downloads the required toolchain automatically. Docker and Helm
+are needed only for their targets. Run `make help` for the full list.
 
 ```sh
 make build        # bin/smtprelay
@@ -160,6 +161,8 @@ locally:
   cluster, and consider a NetworkPolicy.
 - **No queue or retries.** A failed delivery is returned to the client.
 - **One recipient per message.**
+- **Limits on the inbound server** (smtpd defaults): messages up to 10 MB
+  (advertised as `SIZE` in EHLO), and up to 100 concurrent connections.
 - **Strict TLS.** If an MX offers STARTTLS with a certificate that doesn't
   verify, delivery to that host fails rather than falling back to plaintext.
 

@@ -3,6 +3,10 @@
 Guidance for coding agents working in this repository. Read `README.md` for
 what the service does and how it is deployed.
 
+> **Always update the documentation in the same change as the code.** A change
+> is not finished until `README.md` and this file describe what it does. See
+> [Documentation](#documentation).
+
 ## Project at a glance
 
 - An SMTP relay for Kubernetes, written in Go. It takes mail on port 25,
@@ -26,7 +30,7 @@ what the service does and how it is deployed.
 | `deployment/smtprelay/` | Helm chart (Deployment, ClusterIP Service, ServiceAccount, `helm test` pod) |
 | `Makefile` | Build, test, lint, Docker and Helm targets (`make help`); CI calls these |
 | `skaffold.yaml` | Local build and deploy loop |
-| `.github/workflows/ci.yml` | Runs `make lint`, `test-race`, `smoke`, `helm-lint`, `helm-template` |
+| `.github/workflows/ci.yml` | Runs `make lint`, `test-race`, `vuln`, `smoke`, `helm-lint`, `helm-template`; weekly as well |
 
 ## Commands
 
@@ -48,8 +52,11 @@ make test-race-docker  # race tests in a golang container, no gcc needed
 Builds default to `CGO_ENABLED=0`. `make test-race` turns cgo on, so it needs
 gcc; CI runs it.
 
-Before you finish a change, run `make check`, and `make smoke` if you touched
-the Dockerfile or the chart. They must pass.
+Before you finish a change:
+
+1. Run `make check`, and `make smoke` if you touched the Dockerfile or the
+   chart. They must pass.
+2. Update the documentation (see [Documentation](#documentation)).
 
 CI only calls Makefile targets. To change what CI checks, change the Makefile
 target, not the workflow's inline commands.
@@ -80,6 +87,9 @@ target, not the workflow's inline commands.
   reply code.
 - `deliver(addr, helo, from, to, data)` does one SMTP transaction: dial, EHLO,
   STARTTLS when offered, MAIL, RCPT, DATA, QUIT.
+- On SIGINT or SIGTERM, `main()` calls `Shutdown` with `shutdownTimeout`
+  (25s). That leaves in-flight sessions time to finish within Kubernetes'
+  default 30s grace period.
 
 ## Behaviour that must not regress
 
@@ -136,6 +146,31 @@ the README in the same change.
   release, and with it the standard library's security fixes, every time the
   image is rebuilt.
 - To upgrade govulncheck, bump `GOVULNCHECK_VERSION` in the Makefile.
+- In CI, install Go as the newest patch of the `go.mod` minor (`go-version:
+  1.27` plus `check-latest`). Don't use `go-version-file: go.mod`: it installs
+  exactly the `go` line (for example 1.27.4), so govulncheck reports standard
+  library CVEs that are fixed in the Go the image is built with.
+
+## Documentation
+
+Always update the docs in the same change as the code, even when nobody asked
+you to. Don't leave it for a follow-up. A reviewer should be able to read the
+docs and find exactly what the code does.
+
+| If you change… | Update |
+|---|---|
+| Anything users or operators see: behaviour, config, ports, limits, security properties | `README.md` |
+| An `SMTP_*` variable or `Config` default | The configuration table in `README.md` |
+| Helm values or templates | The Helm section and values table in `README.md` |
+| A Makefile target, or what CI runs | The command lists in `README.md` and here, and the CI description in `README.md` |
+| Code structure, a test helper, a convention or an invariant | The relevant section of this file |
+| A deliberate behaviour change | "Behaviour that must not regress" here, the test, and `README.md` |
+| A dependency or the Go version | The dependency notes here, and any version that a doc names |
+| A known gap being closed, or a new one | "Known gaps" here and "Limitations" in `README.md` |
+
+Before you finish, search the docs for names you changed or removed (`grep -n
+<old name> README.md AGENTS.md`) so that nothing stale is left. Keep examples
+runnable: if a doc shows a command, run it.
 
 ## Keep these in sync
 
