@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"crypto"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -26,6 +30,9 @@ type Config struct {
 	DkimKey      string `default:"dkim.key"`
 	DkimSelector string `default:"default"`
 	DkimDomain   string `default:"example.com"`
+	// Hostname is announced in EHLO/HELO to remote MX servers.
+	// Defaults to the OS hostname when empty.
+	Hostname string
 }
 
 func NewConfig() (*Config, error) {
@@ -34,6 +41,13 @@ func NewConfig() (*Config, error) {
 	err := envconfig.Process("smtp", cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	if cfg.Hostname == "" {
+		cfg.Hostname, err = os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("unable to determine hostname, set SMTP_HOSTNAME: %w", err)
+		}
 	}
 
 	return cfg, nil
@@ -45,9 +59,41 @@ func loadPrivateKey(keyfile string) (crypto.Signer, error) {
 		return nil, err
 	}
 
-	block, _ := pem.Decode(data)
+	signer, err := parsePrivateKey(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", keyfile, err)
+	}
 
-	return x509.ParsePKCS1PrivateKey(block.Bytes)
+	return signer, nil
+}
+
+// parsePrivateKey accepts PKCS#1 RSA keys and PKCS#8 keys (RSA, Ed25519).
+func parsePrivateKey(data []byte) (crypto.Signer, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("no PEM data found")
+	}
+
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		return x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "PRIVATE KEY":
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		// DKIM only defines rsa-sha256 and ed25519-sha256.
+		switch k := key.(type) {
+		case *rsa.PrivateKey:
+			return k, nil
+		case ed25519.PrivateKey:
+			return k, nil
+		default:
+			return nil, fmt.Errorf("unsupported private key type %T (DKIM needs RSA or Ed25519)", key)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
+	}
 }
 
 func main() {
@@ -57,60 +103,27 @@ func main() {
 	}
 	log.Printf("Load config: listen to %s, dkim (%s - %s - %s)", cfg.Listen, cfg.DkimDomain, cfg.DkimSelector, cfg.DkimKey)
 
-	dkimEnabled := true
+	r := &relay{
+		hostname: cfg.Hostname,
+		port:     "25",
+		lookupMX: net.LookupMX,
+	}
+
 	privatekey, err := loadPrivateKey(cfg.DkimKey)
 	if err != nil {
 		log.Printf("error load the privatekey %s: %s\n", cfg.DkimKey, err)
-		dkimEnabled = false
+	} else {
+		r.dkim = &dkim.SignOptions{
+			Domain:   cfg.DkimDomain,
+			Selector: cfg.DkimSelector,
+			Signer:   privatekey,
+		}
 	}
 
 	server := &smtpd.Server{
+		Hostname:      cfg.Hostname,
 		MaxRecipients: 1,
-		Handler: func(_ smtpd.Peer, env smtpd.Envelope) error {
-			domain, err := getDomain(env.Recipients[0])
-			if err != nil {
-				log.Println(err)
-				return err
-			}
-
-			mx, err := net.LookupMX(domain)
-			if err != nil {
-				log.Println(err)
-				return err
-			}
-
-			data := env.Data
-
-			if dkimEnabled {
-				dkimOpts := &dkim.SignOptions{
-					Domain:   cfg.DkimDomain,
-					Selector: cfg.DkimSelector,
-					Signer:   privatekey,
-				}
-
-				var msg bytes.Buffer
-
-				if err := dkim.Sign(&msg, bytes.NewReader(env.Data), dkimOpts); err != nil {
-					log.Println(err)
-					return err
-				}
-
-				data = msg.Bytes()
-			}
-
-			for _, hop := range mx {
-				host := strings.TrimRight(hop.Host, ".")
-
-				err := smtp.SendMail(fmt.Sprintf("%s:25", host), nil, env.Sender, env.Recipients, data)
-				if err == nil {
-					log.Printf("Sending email from %s to %s via %s\n", env.Sender, env.Recipients[0], host)
-					return nil
-				}
-
-			}
-
-			return fmt.Errorf("unable to deliver to: %v", mx)
-		},
+		Handler:       r.handle,
 	}
 
 	go func() {
@@ -139,4 +152,131 @@ func getDomain(email string) (string, error) {
 	}
 
 	return addr[1], nil
+}
+
+// relay accepts a message and delivers it to the recipient domain's MX hosts.
+type relay struct {
+	hostname string            // announced in EHLO
+	port     string            // remote SMTP port, "25" in production
+	dkim     *dkim.SignOptions // nil disables signing
+	lookupMX func(string) ([]*net.MX, error)
+}
+
+func (r *relay) handle(_ smtpd.Peer, env smtpd.Envelope) error {
+	domain, err := getDomain(env.Recipients[0])
+	if err != nil {
+		log.Println(err)
+		return err
+	}
+
+	hosts, err := r.lookupMailHosts(domain)
+	if err != nil {
+		log.Println(err)
+		return err
+	}
+
+	data := env.Data
+
+	if r.dkim != nil {
+		var msg bytes.Buffer
+
+		if err := dkim.Sign(&msg, bytes.NewReader(env.Data), r.dkim); err != nil {
+			log.Println(err)
+			return err
+		}
+
+		data = msg.Bytes()
+	}
+
+	var errs []error
+	for _, host := range hosts {
+		err := deliver(net.JoinHostPort(host, r.port), r.hostname, env.Sender, env.Recipients, data)
+		if err == nil {
+			log.Printf("Sending email from %s to %s via %s\n", env.Sender, env.Recipients[0], host)
+			return nil
+		}
+		log.Printf("delivery from %s to %s via %s failed: %s\n", env.Sender, env.Recipients[0], host, err)
+		errs = append(errs, fmt.Errorf("%s: %w", host, err))
+	}
+
+	return fmt.Errorf("unable to deliver to %s: %w", domain, errors.Join(errs...))
+}
+
+// lookupMailHosts returns the hosts to try for domain, in preference order.
+// Per RFC 5321 section 5.1, when a domain has no MX records the domain itself
+// is used as an implicit MX. A null MX (RFC 7505) means the domain accepts no mail.
+func (r *relay) lookupMailHosts(domain string) ([]string, error) {
+	mx, err := r.lookupMX(domain)
+	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return []string{domain}, nil
+		}
+		return nil, err
+	}
+
+	if len(mx) == 0 {
+		return []string{domain}, nil
+	}
+
+	if len(mx) == 1 && mx[0].Host == "." {
+		return nil, fmt.Errorf("domain %s does not accept mail (null MX)", domain)
+	}
+
+	hosts := make([]string, 0, len(mx))
+	for _, hop := range mx {
+		hosts = append(hosts, strings.TrimRight(hop.Host, "."))
+	}
+
+	return hosts, nil
+}
+
+// deliver sends a message to addr (host:port), announcing helo as our
+// hostname and upgrading to TLS when the server offers STARTTLS.
+func deliver(addr, helo, from string, to []string, data []byte) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+
+	c, err := smtp.Dial(addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	if err := c.Hello(helo); err != nil {
+		return err
+	}
+
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return err
+		}
+	}
+
+	if err := c.Mail(from); err != nil {
+		return err
+	}
+
+	for _, rcpt := range to {
+		if err := c.Rcpt(rcpt); err != nil {
+			return err
+		}
+	}
+
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+
+	if err := w.Close(); err != nil {
+		return err
+	}
+
+	return c.Quit()
 }

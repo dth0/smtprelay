@@ -1,0 +1,132 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. Read `README.md` for
+what the service does and how it is deployed.
+
+## Project at a glance
+
+- An SMTP relay for Kubernetes, written in Go. It takes mail on port 25,
+  optionally DKIM-signs it, and delivers it directly to the recipient's MX hosts.
+- All of the code is in `cmd/smtprelay/main.go`, with its tests in
+  `cmd/smtprelay/main_test.go`.
+- Dependencies: `github.com/chrj/smtpd` (inbound server),
+  `github.com/emersion/go-msgauth/dkim` (signing),
+  `github.com/kelseyhightower/envconfig` (config), and the standard library
+  `net/smtp` (outbound).
+- Module path: `github.com/dth0/smtprelay`.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `cmd/smtprelay/main.go` | Config, key loading, the `relay` handler, MX lookup, delivery |
+| `cmd/smtprelay/main_test.go` | Hermetic unit and end-to-end tests |
+| `Dockerfile` | Two-stage build: a `golang:<ver>-alpine` builder, then a pinned `alpine:<ver>` running as UID 65532 on port 2525 |
+| `deployment/smtprelay/` | Helm chart (Deployment, ClusterIP Service, ServiceAccount, `helm test` pod) |
+| `Makefile` | Build, test, lint, Docker and Helm targets (`make help`); CI calls these |
+| `skaffold.yaml` | Local build and deploy loop |
+| `.github/workflows/ci.yml` | Runs `make lint`, `test-race`, `smoke`, `helm-lint`, `helm-template` |
+
+## Commands
+
+Use the Makefile; `make help` lists every target.
+
+```sh
+make build          # bin/smtprelay
+make test           # go test
+make lint           # gofmt check and go vet
+make fmt            # gofmt -w
+make check          # lint, test, helm-lint (no Docker needed)
+make smoke          # docker build, then a hardened run that checks for a 220 greeting
+make ci             # everything CI runs (test-race needs a C compiler)
+```
+
+Builds default to `CGO_ENABLED=0`. `make test-race` turns cgo on, so it needs
+gcc; CI runs it.
+
+Before you finish a change, run `make check`, and `make smoke` if you touched
+the Dockerfile or the chart. They must pass.
+
+CI only calls Makefile targets. To change what CI checks, change the Makefile
+target, not the workflow's inline commands.
+
+## How the code is structured
+
+- `NewConfig()` reads the `SMTP_*` environment variables into `Config`. An
+  empty `Hostname` falls back to `os.Hostname()`.
+- `loadPrivateKey(file)` reads `DKIMPATH/<file>` and calls
+  `parsePrivateKey(data)`, which is the part that can be tested.
+- `relay` holds everything the handler depends on:
+  - `hostname`: the name sent in EHLO,
+  - `port`: the remote SMTP port, `"25"` in production,
+  - `dkim`: `*dkim.SignOptions`, where `nil` turns signing off,
+  - `lookupMX`: `net.LookupMX` in production.
+
+  Tests swap `port` and `lookupMX` to point delivery at a local fake server.
+  Add any new external dependency the same way, as a field on `relay`, rather
+  than as a package global.
+- `relay.handle` is the `smtpd` handler. It runs `getDomain`, then
+  `lookupMailHosts`, signs if DKIM is on, then calls `deliver` for each host
+  until one succeeds.
+- `deliver(addr, helo, from, to, data)` does one SMTP transaction: dial, EHLO,
+  STARTTLS when offered, MAIL, RCPT, DATA, QUIT.
+
+## Behaviour that must not regress
+
+Each of these has a test. If you change one on purpose, update the test and
+the README in the same change.
+
+- A key file that isn't PEM returns an error; it never panics.
+- Only RSA (PKCS#1 or PKCS#8) and Ed25519 (PKCS#8) keys are accepted, because
+  DKIM defines no other algorithms.
+- EHLO uses the configured hostname, never `localhost`.
+- STARTTLS is used when offered, and the certificate is verified against the
+  MX hostname. Don't add `InsecureSkipVerify` or a silent fallback to plaintext.
+- No MX records, or a not-found DNS answer: deliver to the domain itself.
+  Other DNS errors are returned.
+- A null MX (a single `.` record) is rejected without trying to deliver.
+- MX hosts are tried in order. Each failure is logged, and the final error
+  joins every host's error.
+- The message body is forwarded unchanged when DKIM is off.
+- The container runs as non-root, with a read-only root filesystem and no
+  capabilities. Don't add anything that needs root, a writable filesystem or
+  a port below 1024 inside the container. CI's smoke test enforces this.
+
+## Writing tests
+
+- Keep tests hermetic: no real DNS, no outside network, no port 25, no files
+  under `/etc`.
+- Use the helpers in `main_test.go`:
+  - `startFakeMX(t, tlsConfig)`: an `smtpd` server on `127.0.0.1:0` that
+    records the EHLO name and the envelope.
+  - `staticMX(hosts...)`: a fake `lookupMX`.
+  - `closedPort(t)`: a port with nothing listening on it.
+  - `selfSignedTLS(t)`: an untrusted server certificate.
+- To make one MX fail while another works, use `::1` as the failing host. The
+  fake server listens only on `127.0.0.1`.
+- `smtpd` hands the handler message data with LF line endings, and `net/smtp`
+  writes CRLF on the wire. Test messages use LF so that they match production.
+- Generate keys inside the test. Don't commit key files.
+
+## Keep these in sync
+
+- The Go version in `go.mod` and the `golang:` builder image in `Dockerfile`.
+  CI's docker build fails when they drift.
+- The `Config` fields and defaults, and the configuration table in `README.md`.
+- `DKIMPATH` and the volume `mountPath` in
+  `deployment/smtprelay/templates/deployment.yaml`.
+- The container port. `SMTP_LISTEN` and `EXPOSE` in the `Dockerfile` must match
+  `containerPort` in `values.yaml`; the chart also sets `SMTP_LISTEN` from it.
+- The non-root UID 65532, used in the `Dockerfile` and in `podSecurityContext`.
+- When the chart changes, bump `version` in `Chart.yaml` (and the release
+  `version` in `skaffold.yaml`).
+
+## Known gaps (not bugs to fix silently)
+
+These are deliberate or still open. Ask before changing them:
+
+- No SMTP authentication or sender allowlist. This is an open relay inside the cluster.
+- No queue or retries. Delivery is synchronous.
+- `MaxRecipients: 1`.
+- `image.tag` defaults to `latest` rather than to the chart's `appVersion`,
+  because no versioned images are published yet.

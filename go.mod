@@ -1,6 +1,6 @@
-module github.com/dtheodoro/smtprelay
+module github.com/dth0/smtprelay
 
-go 1.26
+go 1.26.0
 
 require github.com/chrj/smtpd v0.3.1
 
@@ -9,4 +9,4 @@ require (
 	github.com/kelseyhightower/envconfig v1.4.0
 )
 
-require golang.org/x/crypto v0.0.0-20220518034528-6f7dac969898 // indirect
+require golang.org/x/crypto v0.59.0 // indirect

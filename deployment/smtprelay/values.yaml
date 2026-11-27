@@ -9,7 +9,22 @@ image:
   pullPolicy: IfNotPresent
   tag: "latest"
 
+# Extra environment variables for the container, e.g.:
+#   - name: SMTP_HOSTNAME
+#     value: relay.example.org
+# SMTP_LISTEN is set by the chart from containerPort.
 envVars: []
+
+# Port the relay listens on inside the pod. It must be >= 1024 because the
+# container runs as a non-root user; the Service still exposes service.port.
+containerPort: 2525
+
+dkim:
+  # Name of the Secret holding the DKIM private key. It is mounted at
+  # /etc/smtprelay/dkim; set SMTP_DKIMKEY to the key's file name in it.
+  secretName: dkim
+  # When true the pod starts without the Secret and mail is sent unsigned.
+  optional: true
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
@@ -26,15 +41,19 @@ serviceAccount:
 podAnnotations: {}
 
 podSecurityContext:
-  fsGroup: 1000
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
 
-securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
 
 
 service:

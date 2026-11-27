@@ -1,0 +1,49 @@
+name: CI
+
+# Each step calls a Makefile target, so `make ci` locally runs the same checks.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: lint (gofmt, go vet)
+        run: make lint
+
+      - name: test (race detector)
+        run: make test-race
+
+  docker:
+    # Also catches the Dockerfile builder image drifting from the go.mod version.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: build image and smoke test (non-root, read-only, no capabilities)
+        run: make smoke TAG=ci
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-helm@v4
+
+      - name: helm lint
+        run: make helm-lint
+
+      - name: helm template
+        run: make helm-template > /dev/null

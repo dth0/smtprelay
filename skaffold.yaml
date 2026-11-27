@@ -19,4 +19,4 @@ deploy:
       setValueTemplates:
         image.repository: "{{.IMAGE_REPO_dtheodoro_smtprelay}}"
         image.tag: "{{.IMAGE_TAG_dtheodoro_smtprelay}}@{{.IMAGE_DIGEST_dtheodoro_smtprelay}}"
-      version: 0.1.0
+      version: 0.2.0

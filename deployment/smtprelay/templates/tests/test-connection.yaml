@@ -7,9 +7,21 @@ metadata:
   annotations:
     "helm.sh/hook": test
 spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile:
+      type: RuntimeDefault
   containers:
-    - name: wget
-      image: busybox
-      command: ['wget']
-      args: ['{{ include "smtprelay.fullname" . }}:{{ .Values.service.port }}']
+    - name: smtp-banner
+      image: busybox:1.37
+      # Expect the SMTP greeting ("220 ...") from the service.
+      command: ['sh', '-c']
+      args:
+        - echo QUIT | nc -w 5 {{ include "smtprelay.fullname" . }} {{ .Values.service.port }} | grep -q '^220'
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
   restartPolicy: Never
